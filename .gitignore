@@ -18,3 +18,8 @@ next-env.d.ts
 /pulse*.jpg
 /review.mjs
 /AGENTS.md
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
