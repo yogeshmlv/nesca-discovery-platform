@@ -16,146 +16,285 @@ import {
   Navigation,
   Play,
   Layers,
-  CircleAlert, RefreshCw, WifiOff, LoaderCircle,
+  CircleAlert,
+  RefreshCw,
+  WifiOff,
+  LoaderCircle,
 } from "lucide-react";
 import MapView from "./map";
-const empty: any[] = [];
-async function api(
+
+const EMPTY_ITEMS: any[] = [];
+const NEARBY_PAGE_SIZE = 8;
+const CLIENT_TIMEOUT_MS = 15_000;
+const DEBOUNCE_MS = 600;
+const STALE_TIME_MS = 180_000;
+
+const FEED_TOPICS = ["AI", "Technology", "React", "Startups", "Python"];
+const NEARBY_CATEGORIES = [
+  "Pharmacies",
+  "Health",
+  "Groceries",
+  "Cafés",
+  "Restaurants",
+  "ATM",
+  "Hotels",
+];
+const RADIUS_OPTIONS = [1, 2, 5, 10, 25];
+
+async function fetchApi(
   path: string,
   params: Record<string, string>,
   signal?: AbortSignal,
 ) {
-  const res = await fetch("/api/" + path + "?" + new URLSearchParams(params), {
-    signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
-  }).catch((e)=>{
-    if(signal?.aborted) throw e;
-    throw Error(e.name==="TimeoutError"?"The search took too long. Please retry.":"Couldn’t connect. Check your connection and try again.");
+  const timeoutSignal = AbortSignal.timeout(CLIENT_TIMEOUT_MS);
+  const combinedSignal = signal
+    ? AbortSignal.any([signal, timeoutSignal])
+    : timeoutSignal;
+
+  const res = await fetch(`/api/${path}?${new URLSearchParams(params)}`, {
+    signal: combinedSignal,
+  }).catch((err) => {
+    if (signal?.aborted) throw err;
+    throw Error(
+      err.name === "TimeoutError"
+        ? "The search took too long. Please retry."
+        : "Couldn’t connect. Check your connection and try again.",
+    );
   });
-  const data = await res.json().catch(()=>{throw Error("The service didn’t respond as expected. Please retry.")});
-  if (!res.ok)
+
+  const data = await res.json().catch(() => {
+    throw Error("The service didn’t respond as expected. Please retry.");
+  });
+
+  if (!res.ok) {
     throw Error(
       data.error || data.warnings?.join(" · ") || "Service unavailable",
     );
-  if(path!=="reverse"&&!Array.isArray(data?.items)) throw Error("Couldn’t read these results. Try again.");
+  }
+  if (path !== "reverse" && !Array.isArray(data?.items)) {
+    throw Error("Couldn’t read these results. Try again.");
+  }
   return data;
 }
-function Loading({feed}:{feed:boolean}){
-  return <div className="loading" role="status">
-    <div className="progress"><LoaderCircle/>{feed?"Finding recent posts…":"Finding nearby places…"}</div>
-    {[0,1,2].map(i=><article key={i} aria-hidden="true" className="placeholder">
-      {feed && i===0 && <div className="shimmer cover"/>}
-      <div className="row"><div className="shimmer dot"/><div className="lines"><div className="shimmer"/><div className="shimmer"/></div></div>
-    </article>)}
-  </div>
+
+function LoadingSkeleton({ feed }: { feed: boolean }) {
+  return (
+    <div className="loading" role="status">
+      <div className="progress">
+        <LoaderCircle />
+        {feed ? "Finding recent posts…" : "Finding nearby places…"}
+      </div>
+      {[0, 1, 2].map((index) => (
+        <article key={index} aria-hidden="true" className="placeholder">
+          {feed && index === 0 && <div className="shimmer cover" />}
+          <div className="row">
+            <div className="shimmer dot" />
+            <div className="lines">
+              <div className="shimmer" />
+              <div className="shimmer" />
+            </div>
+          </div>
+        </article>
+      ))}
+    </div>
+  );
 }
-function useDelay(value: string) {
-  const [v, set] = useState(value);
+
+/** Delays updating a value until the user pauses typing for 600 ms. */
+function useDebouncedValue(value: string) {
+  const [debounced, setDebounced] = useState(value);
   useEffect(() => {
-    const t = setTimeout(() => set(value.trim()), 600);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setDebounced(value.trim()), DEBOUNCE_MS);
+    return () => clearTimeout(timer);
   }, [value]);
-  return v;
+  return debounced;
 }
+
 export default function Screen({ feed }: { feed: boolean }) {
-  const [client] = useState(
+  const [queryClient] = useState(
     () =>
       new QueryClient({
         defaultOptions: {
           queries: {
             retry: false,
-            staleTime: 180000,
+            staleTime: STALE_TIME_MS,
             refetchOnWindowFocus: false,
           },
         },
       }),
   );
+
   return (
-    <QueryClientProvider client={client}>
-      <Main feed={feed} />
+    <QueryClientProvider client={queryClient}>
+      <MainScreen feed={feed} />
     </QueryClientProvider>
   );
 }
-function Main({ feed }: { feed: boolean }) {
-  const [input, set] = useState(
-      feed ? "Latest AI updates" : "Pharmacies near me",
-    ),
-    [loc, type] = useState(""),
-    [place, pick] = useState<any>(null),
-    [radius, range] = useState("5"),
-    [limit, expand] = useState(8),
-    [latest, sortLatest] = useState(false),
-    [source, filter] = useState("All"),
-    [detail, choose] = useState<any>(null),
-    [message, say] = useState(""),
-    [saved, save] = useState<any[]>([]),
-    [only, show] = useState(false);
-  const q = useDelay(input),
-    address = useDelay(loc);
+
+function MainScreen({ feed }: { feed: boolean }) {
+  const [searchInput, setSearchInput] = useState(
+    feed ? "Latest AI updates" : "Pharmacies near me",
+  );
+  const [locationInput, setLocationInput] = useState("");
+  const [selectedPlace, setSelectedPlace] = useState<any>(null);
+  const [radiusKm, setRadiusKm] = useState("5");
+  const [visibleCount, setVisibleCount] = useState(NEARBY_PAGE_SIZE);
+  const [sortLatest, setSortLatest] = useState(false);
+  const [selectedSource, setSelectedSource] = useState("All");
+  const [selectedDetail, setSelectedDetail] = useState<any>(null);
+  const [statusMessage, setStatusMessage] = useState("");
+  const [savedPosts, setSavedPosts] = useState<any[]>([]);
+  const [showSavedOnly, setShowSavedOnly] = useState(false);
+
+  const debouncedQuery = useDebouncedValue(searchInput);
+  const debouncedAddress = useDebouncedValue(locationInput);
+
+  // Load saved Discover bookmarks from localStorage on mount
   useEffect(() => {
     try {
-      const stored=JSON.parse(localStorage.getItem("pulse") || "[]");
-      if(Array.isArray(stored)) save(stored.filter(a=>a?.title && /^https?:\/\//i.test(a.url)));
-    } catch {say("Saved posts are unavailable in this browser.")}
+      const stored = JSON.parse(localStorage.getItem("pulse") || "[]");
+      if (Array.isArray(stored)) {
+        setSavedPosts(
+          stored.filter((item) => item?.title && /^https?:\/\//i.test(item.url)),
+        );
+      }
+    } catch {
+      setStatusMessage("Saved posts are unavailable in this browser.");
+    }
   }, []);
-  const locations = useQuery({
-    queryKey: ["location", address],
-    enabled: !feed && !place && address.length > 1 && address===loc.trim(),
-    queryFn: ({ signal }) => api("location", { q: address }, signal),
+
+  // Reset pagination whenever search inputs change
+  useEffect(() => {
+    setVisibleCount(NEARBY_PAGE_SIZE);
+  }, [debouncedQuery, selectedPlace, radiusKm]);
+
+  const locationQuery = useQuery({
+    queryKey: ["location", debouncedAddress],
+    enabled:
+      !feed &&
+      !selectedPlace &&
+      debouncedAddress.length > 1 &&
+      debouncedAddress === locationInput.trim(),
+    queryFn: ({ signal }) =>
+      fetchApi("location", { q: debouncedAddress }, signal),
   });
-  const results = useQuery({
-    queryKey: [feed, q, place, radius],
-    enabled: !!q && q===input.trim() && (feed || !!place) && !only,
+
+  const resultsQuery = useQuery({
+    queryKey: [feed, debouncedQuery, selectedPlace, radiusKm],
+    enabled:
+      Boolean(debouncedQuery) &&
+      debouncedQuery === searchInput.trim() &&
+      (feed || Boolean(selectedPlace)) &&
+      !showSavedOnly,
     queryFn: ({ signal }) =>
       feed
-        ? api("feed", { q }, signal)
-        : api(
+        ? fetchApi("feed", { q: debouncedQuery }, signal)
+        : fetchApi(
             "nearby",
-            { q, lat: place.lat, lon: place.lon, r: radius },
+            {
+              q: debouncedQuery,
+              lat: selectedPlace.lat,
+              lon: selectedPlace.lon,
+              r: radiusKm,
+            },
             signal,
           ),
   });
-  const items: any[] = only ? saved : results.data?.items || empty;
-  useEffect(()=>expand(8),[q,place,radius]);
-  function select(a: any) {
-    pick(a);
-    type(a.label);
-    say("");
-    choose(null);
+
+  function selectPlace(place: any) {
+    setSelectedPlace(place);
+    setLocationInput(place.label);
+    setStatusMessage("");
+    setSelectedDetail(null);
   }
-  function gps() {
-    if(!navigator.geolocation) return say("Enter a city or address. This browser doesn’t support location access.");
-    say("Finding your location…");
+
+  function handleUseCurrentLocation() {
+    if (!navigator.geolocation) {
+      return setStatusMessage(
+        "Enter a city or address. This browser doesn’t support location access.",
+      );
+    }
+    setStatusMessage("Finding your location…");
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
-        const lat = String(pos.coords.latitude),
-          lon = String(pos.coords.longitude);
-        const label =
-          (await api("reverse", { lat, lon }).catch(() => null))?.label ||
-          "Current location";
-        select({ lat: +lat, lon: +lon, label });
+        const lat = String(pos.coords.latitude);
+        const lon = String(pos.coords.longitude);
+        const reversed = await fetchApi("reverse", { lat, lon }).catch(
+          () => null,
+        );
+        selectPlace({
+          lat: Number(lat),
+          lon: Number(lon),
+          label: reversed?.label || "Current location",
+        });
       },
-      () => say("Location unavailable. Enter a city or address instead."),
-      { timeout: 10000 },
+      () =>
+        setStatusMessage("Location unavailable. Enter a city or address instead."),
+      { timeout: 10_000 },
     );
   }
-  function search(v: string) {
-    set(v);
-    filter("All");
-    show(false);
-    choose(null);
+
+  function handleSearchChange(value: string) {
+    setSearchInput(value);
+    setSelectedSource("All");
+    setShowSavedOnly(false);
+    setSelectedDetail(null);
   }
-  let list = items.filter((a) => source === "All" || a.source === source);
-  if(feed && !only && !latest && source==="All"){
-    const featured=["YouTube","DEV","Hacker News"].map(s=>list.find(a=>a.source===s)).filter(Boolean);
-    list=[...featured,...list.filter(a=>!featured.includes(a))];
+
+  function stripInlineRadius(text: string) {
+    return text.replace(/(?:within\s*)?\d+(?:\.\d+)?\s*km/i, "").trim();
   }
-  const locating=!place&&!feed;
-  const query=locating?locations:results;
-  const typing=locating?address!==loc.trim():q!==input.trim();
-  const paused=query.isPaused;
-  const warnings=locating?[]:results.data?.warnings||[];
-  const partial=warnings.length>0;
-  const pending=!only&&!locating&&(typing||(!results.data&&results.isFetching));
+
+  function toggleBookmark(post: any, isSaved: boolean) {
+    const updated = isSaved
+      ? savedPosts.filter((item) => item.url !== post.url)
+      : [post, ...savedPosts];
+    try {
+      localStorage.setItem("pulse", JSON.stringify(updated));
+    } catch {
+      setStatusMessage("Bookmarks are only available until you leave this page.");
+    }
+    setSavedPosts(updated);
+  }
+
+  const rawItems: any[] = showSavedOnly
+    ? savedPosts
+    : resultsQuery.data?.items || EMPTY_ITEMS;
+
+  let filteredItems = rawItems.filter(
+    (item) => selectedSource === "All" || item.source === selectedSource,
+  );
+
+  // In "Featured" mode, surface one top item from each platform first
+  if (feed && !showSavedOnly && !sortLatest && selectedSource === "All") {
+    const featured = ["YouTube", "DEV", "Hacker News"]
+      .map((platform) => filteredItems.find((item) => item.source === platform))
+      .filter(Boolean);
+    filteredItems = [
+      ...featured,
+      ...filteredItems.filter((item) => !featured.includes(item)),
+    ];
+  }
+
+  const isSelectingLocation = !selectedPlace && !feed;
+  const activeQuery = isSelectingLocation ? locationQuery : resultsQuery;
+  const isTyping = isSelectingLocation
+    ? debouncedAddress !== locationInput.trim()
+    : debouncedQuery !== searchInput.trim();
+  const isOffline = activeQuery.isPaused;
+  const warnings: string[] = isSelectingLocation
+    ? []
+    : resultsQuery.data?.warnings || [];
+  const hasPartialFailure = warnings.length > 0;
+  const isInitialLoading =
+    !showSavedOnly &&
+    !isSelectingLocation &&
+    (isTyping || (!resultsQuery.data && resultsQuery.isFetching));
+
+  const visibleItems = feed
+    ? filteredItems
+    : filteredItems.slice(0, visibleCount);
+
   return (
     <>
       <header>
@@ -173,60 +312,87 @@ function Main({ feed }: { feed: boolean }) {
           </a>
         </nav>
       </header>
+
       <main className={feed ? "feed" : ""}>
         <section>
           <div className="row">
             <h1>{feed ? "Discover" : "Nearby"}</h1>
             {feed ? (
               <button
-                className={only ? "active" : ""}
+                className={showSavedOnly ? "active" : ""}
                 onClick={() => {
-                  show(!only);
-                  filter("All");
+                  setShowSavedOnly(!showSavedOnly);
+                  setSelectedSource("All");
                 }}
               >
-                <Bookmark /> Saved {saved.length || ""}
+                <Bookmark /> Saved {savedPosts.length || ""}
               </button>
             ) : (
-              <button onClick={gps}>
+              <button onClick={handleUseCurrentLocation}>
                 <LocateFixed />
                 Use my location
               </button>
             )}
           </div>
+
           {!feed && (
             <>
               <label>
                 <MapPin />
                 <input
                   aria-label="Location"
-                  value={loc}
-                  onFocus={e=>e.target.select()}
-                  onKeyDown={e=>{
-                    if(e.key==="Enter" && !place && address===loc.trim() && locations.data?.items.length) select(locations.data.items[0]);
+                  value={locationInput}
+                  onFocus={(e) => e.target.select()}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === "Enter" &&
+                      !selectedPlace &&
+                      debouncedAddress === locationInput.trim() &&
+                      locationQuery.data?.items.length
+                    ) {
+                      selectPlace(locationQuery.data.items[0]);
+                    }
                   }}
                   placeholder="Enter a city, area or address"
                   onChange={(e) => {
-                    type(e.target.value);
-                    pick(null);
-                    say("");
+                    setLocationInput(e.target.value);
+                    setSelectedPlace(null);
+                    setStatusMessage("");
                   }}
                 />
               </label>
-              {message && <p role="status">{message}</p>}
-              {!place && loc.trim().length>1 && (typing || locations.isFetching) && <div className="progress" role="status"><LoaderCircle/>Finding locations…</div>}
-              {!place &&
-                address === loc.trim() &&
-                locations.data?.items.map((a: any, i: number) => (
-                  <button className="option" key={i} onClick={() => select(a)}>
-                    {a.label}
+
+              {statusMessage && <p role="status">{statusMessage}</p>}
+
+              {!selectedPlace &&
+                locationInput.trim().length > 1 &&
+                (isTyping || locationQuery.isFetching) && (
+                  <div className="progress" role="status">
+                    <LoaderCircle />
+                    Finding locations…
+                  </div>
+                )}
+
+              {!selectedPlace &&
+                debouncedAddress === locationInput.trim() &&
+                locationQuery.data?.items.map((loc: any, index: number) => (
+                  <button
+                    className="option"
+                    key={index}
+                    onClick={() => selectPlace(loc)}
+                  >
+                    {loc.label}
                   </button>
                 ))}
-              {!place && !typing && locations.data?.items.length === 0 && (
-                <p>No locations found. Try a nearby city.</p>
-              )}
+
+              {!selectedPlace &&
+                !isTyping &&
+                locationQuery.data?.items.length === 0 && (
+                  <p>No locations found. Try a nearby city.</p>
+                )}
             </>
           )}
+
           <label>
             <Search />
             <input
@@ -234,56 +400,51 @@ function Main({ feed }: { feed: boolean }) {
               placeholder={
                 feed ? "Search a topic or tag" : "Find a service nearby"
               }
-              value={input}
-              onChange={(e) => search(e.target.value)}
+              value={searchInput}
+              onChange={(e) => handleSearchChange(e.target.value)}
             />
-            {input && (
-              <button aria-label="Clear search" onClick={() => search("")}>
+            {searchInput && (
+              <button
+                aria-label="Clear search"
+                onClick={() => handleSearchChange("")}
+              >
                 <X />
               </button>
             )}
           </label>
+
           <div className="chips">
-            {(feed
-              ? ["AI", "Technology", "React", "Startups", "Python"]
-              : [
-                  "Pharmacies",
-                  "Health",
-                  "Groceries",
-                  "Cafés",
-                  "Restaurants",
-                  "ATM",
-                  "Hotels",
-                ]
-            ).map((t) => (
+            {(feed ? FEED_TOPICS : NEARBY_CATEGORIES).map((chip) => (
               <button
-                key={t}
+                key={chip}
                 className={
-                  input.toLowerCase().includes(t.toLowerCase()) && !only
+                  searchInput.toLowerCase().includes(chip.toLowerCase()) &&
+                  !showSavedOnly
                     ? "active"
                     : ""
                 }
-                onClick={() => search(t)}
+                onClick={() => handleSearchChange(chip)}
               >
                 {feed ? "#" : ""}
-                {t}
+                {chip}
               </button>
             ))}
           </div>
+
           {feed ? (
             <>
               <h3>Source</h3>
               <div className="chips">
                 {[
                   "All",
-                  ...(results.data?.sources || ["DEV", "Hacker News"]),
-                ].map((t) => (
+                  ...(resultsQuery.data?.sources || ["DEV", "Hacker News"]),
+                ].map((src) => (
                   <button
-                    className={source === t ? "active" : ""}
-                    key={t}
-                    onClick={() => filter(t)}
+                    className={selectedSource === src ? "active" : ""}
+                    key={src}
+                    onClick={() => setSelectedSource(src)}
                   >
-                    {t}
+                    {src}
                   </button>
                 ))}
               </div>
@@ -293,154 +454,312 @@ function Main({ feed }: { feed: boolean }) {
               <b>Search radius</b>
               <select
                 aria-label="Radius"
-                value={radius}
-                onChange={(e) => {range(e.target.value);set(input.replace(/(?:within\s*)?\d+(?:\.\d+)?\s*km/i,"").trim())}}
+                value={radiusKm}
+                onChange={(e) => {
+                  setRadiusKm(e.target.value);
+                  setSearchInput(stripInlineRadius(searchInput));
+                }}
               >
-                {[1, 2, 5, 10, 25].map((n) => (
-                  <option key={n} value={n}>
-                    {n} km
+                {RADIUS_OPTIONS.map((km) => (
+                  <option key={km} value={km}>
+                    {km} km
                   </option>
                 ))}
               </select>
             </div>
           )}
-          {feed && message && <p role="status">{message}</p>}
-          {!only && !typing && (paused||query.error||partial) && (
-            <div className="notice" role="alert">
-              {paused?<WifiOff/>:<CircleAlert/>}
-              <div><b>{paused?"You’re offline":query.error?"Search interrupted":"Some sources didn’t respond"}</b>
-              <p>{paused?"Search will resume when you reconnect.":query.error?.message||warnings.join(" · ")}</p>
-              {!paused && <button disabled={query.isFetching} onClick={()=>query.refetch()}><RefreshCw/>{query.isFetching?"Retrying…":"Retry"}</button>}</div>
-            </div>
-          )}
+
+          {feed && statusMessage && <p role="status">{statusMessage}</p>}
+
+          {!showSavedOnly &&
+            !isTyping &&
+            (isOffline || activeQuery.error || hasPartialFailure) && (
+              <div className="notice" role="alert">
+                {isOffline ? <WifiOff /> : <CircleAlert />}
+                <div>
+                  <b>
+                    {isOffline
+                      ? "You’re offline"
+                      : activeQuery.error
+                        ? "Search interrupted"
+                        : "Some sources didn’t respond"}
+                  </b>
+                  <p>
+                    {isOffline
+                      ? "Search will resume when you reconnect."
+                      : activeQuery.error?.message || warnings.join(" · ")}
+                  </p>
+                  {!isOffline && (
+                    <button
+                      disabled={activeQuery.isFetching}
+                      onClick={() => activeQuery.refetch()}
+                    >
+                      <RefreshCw />
+                      {activeQuery.isFetching ? "Retrying…" : "Retry"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
         </section>
-        <div className="content" aria-busy={pending}>
-          {pending ? <Loading feed={feed}/> : <>
-          {!feed && !place && (
-            <article className="intro">
-              <MapPin size={46} />
-              <h2>Find what you need, nearby.</h2>Choose a location to see live
-              results.
-            </article>
-          )}
-          {!feed && place && (
-            <><MapView place={place} items={items} limit={limit} choose={choose} />
-            <a className="credit" href="https://www.geoapify.com/" target="_blank" rel="noreferrer">Powered by Geoapify</a></>
-          )}
-          {!only && results.isFetching && (
-            <p role="status">Updating results…</p>
-          )}
-          {!only && !q && <p>Enter a search to get started.</p>}
-          {feed && !only && source==="All" && results.data ?
-            <div className="row sort"><h3>{latest?"Latest posts":"Across platforms"}</h3>
-              <select aria-label="Sort posts" value={latest?"Latest":"Featured"} onChange={e=>sortLatest(e.target.value==="Latest")}><option>Featured</option><option>Latest</option></select>
-            </div> : (only || results.data) && (
-            <h3>
-              {only
-                ? "Saved"
-                : feed
-                  ? "Latest posts"
-                  : Math.min(limit,items.length)+" of "+items.length +
-                    " nearby results · " +
-                    results.data.radius / 1000 +
-                    " km"}
-            </h3>
-          )}
-          {(only || results.data) && !list.length && (
-            <article className="nohits" role="status">
-              {only?<Bookmark/>:<Search/>}
-              <h3>{only?"No saved posts here":warnings.includes(source+" unavailable")?source+" is unavailable":"No matches for “"+q+"”"}</h3>
-              <p>{only?"Use the bookmark on a post to keep it here.":source!=="All"?"Try the other platforms.":feed?"Try a shorter topic or another tag.":"Try another category or search a wider area."}</p>
-              {source!=="All"?<button onClick={()=>filter("All")}>Show all sources</button>:only?<button onClick={()=>show(false)}>Explore posts</button>:!feed && results.data.radius<25000?<button onClick={()=>{range("25");search(input.replace(/(?:within\s*)?\d+(?:\.\d+)?\s*km/i,"").trim())}}>Search within 25 km</button>:<button onClick={()=>search("")}>Clear search</button>}
-            </article>
-          )}
-          {(feed?list:list.slice(0,limit)).map((a, i) => {
-            if (!feed)
-              return (
-                <article key={a.id} className="business">
-                  <span>{i + 1}</span>
-                  <div>
-                    <b>{a.title}</b>
-                    <small>
-                      {a.meters < 1000
-                        ? a.meters + " m"
-                        : (a.meters / 1000).toFixed(1) + " km"}{" "}
-                      · {a.address?.startsWith(a.title+", ")?a.address.slice(a.title.length+2):a.address}
-                    </small>
-                  </div>
-                  <button onClick={() => choose(a)}>View details</button>
+
+        <div className="content" aria-busy={isInitialLoading}>
+          {isInitialLoading ? (
+            <LoadingSkeleton feed={feed} />
+          ) : (
+            <>
+              {!feed && !selectedPlace && (
+                <article className="intro">
+                  <MapPin size={46} />
+                  <h2>Find what you need, nearby.</h2>
+                  Choose a location to see live results.
                 </article>
-              );
-            const marked = saved.some((s) => s.url === a.url);
-            return (
-              <article key={a.url} className="post">
-                {a.image && (
+              )}
+
+              {!feed && selectedPlace && (
+                <>
+                  <MapView
+                    place={selectedPlace}
+                    items={rawItems}
+                    limit={visibleCount}
+                    choose={setSelectedDetail}
+                  />
                   <a
-                    className="image"
-                    href={a.url}
+                    className="credit"
+                    href="https://www.geoapify.com/"
                     target="_blank"
                     rel="noreferrer"
                   >
-                    <img alt={a.title} loading="lazy" src={a.image} onError={e=>{e.currentTarget.parentElement!.hidden=true}} />
-                    {a.source === "YouTube" && <Play />}
+                    Powered by Geoapify
                   </a>
-                )}
-                <div className="pad">
-                  <div className="row">
-                    <span className="avatar" data-platform={a.source}>{a.source==="YouTube"?"▶":a.source==="DEV"?"DEV":"Y"}</span>
-                    <div>
-                      <b>{a.source==="Hacker News"?"Submitted by ":""}{a.author}</b>
-                      <small>
-                        {a.source} · {new Date(a.date).toLocaleString("en-GB",{day:"numeric",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"})}
-                      </small>
-                    </div>
-                    <button
-                      aria-label={marked ? "Remove bookmark" : "Bookmark"}
-                      onClick={() => {
-                        const next = marked
-                          ? saved.filter((s) => s.url !== a.url)
-                          : [a, ...saved];
-                        try{localStorage.setItem("pulse", JSON.stringify(next));}catch{say("Bookmarks are only available until you leave this page.")}
-                        save(next);
-                      }}
-                    >
-                      <Bookmark fill={marked ? "currentColor" : "none"} />
-                    </button>
-                  </div>
-                  <h2>{a.title}</h2>
-                  {a.source==="Hacker News" && /^https?:\/\//i.test(a.body) ? <a className="story" href={a.body} target="_blank" rel="noreferrer">Read linked article <ArrowUpRight/></a>:<p>{a.body}</p>}
-                  <a href={a.url} target="_blank" rel="noreferrer">
-                    {a.source==="Hacker News"?"View discussion":"View original"} <ArrowUpRight />
-                  </a>
+                </>
+              )}
+
+              {!showSavedOnly && resultsQuery.isFetching && (
+                <p role="status">Updating results…</p>
+              )}
+
+              {!showSavedOnly && !debouncedQuery && (
+                <p>Enter a search to get started.</p>
+              )}
+
+              {feed &&
+              !showSavedOnly &&
+              selectedSource === "All" &&
+              resultsQuery.data ? (
+                <div className="row sort">
+                  <h3>{sortLatest ? "Latest posts" : "Across platforms"}</h3>
+                  <select
+                    aria-label="Sort posts"
+                    value={sortLatest ? "Latest" : "Featured"}
+                    onChange={(e) => setSortLatest(e.target.value === "Latest")}
+                  >
+                    <option>Featured</option>
+                    <option>Latest</option>
+                  </select>
                 </div>
-              </article>
-            );
-          })}
-          {!feed && items.length>limit && <button className="more" onClick={()=>expand(limit+8)}>Show more nearby</button>}
-          </>}
+              ) : (
+                (showSavedOnly || resultsQuery.data) && (
+                  <h3>
+                    {showSavedOnly
+                      ? "Saved"
+                      : feed
+                        ? "Latest posts"
+                        : `${Math.min(visibleCount, rawItems.length)} of ${rawItems.length} nearby results · ${resultsQuery.data.radius / 1000} km`}
+                  </h3>
+                )
+              )}
+
+              {(showSavedOnly || resultsQuery.data) &&
+                filteredItems.length === 0 && (
+                  <article className="nohits" role="status">
+                    {showSavedOnly ? <Bookmark /> : <Search />}
+                    <h3>
+                      {showSavedOnly
+                        ? "No saved posts here"
+                        : warnings.includes(`${selectedSource} unavailable`)
+                          ? `${selectedSource} is unavailable`
+                          : `No matches for “${debouncedQuery}”`}
+                    </h3>
+                    <p>
+                      {showSavedOnly
+                        ? "Use the bookmark on a post to keep it here."
+                        : selectedSource !== "All"
+                          ? "Try the other platforms."
+                          : feed
+                            ? "Try a shorter topic or another tag."
+                            : "Try another category or search a wider area."}
+                    </p>
+                    {selectedSource !== "All" ? (
+                      <button onClick={() => setSelectedSource("All")}>
+                        Show all sources
+                      </button>
+                    ) : showSavedOnly ? (
+                      <button onClick={() => setShowSavedOnly(false)}>
+                        Explore posts
+                      </button>
+                    ) : !feed && resultsQuery.data.radius < 25_000 ? (
+                      <button
+                        onClick={() => {
+                          setRadiusKm("25");
+                          handleSearchChange(stripInlineRadius(searchInput));
+                        }}
+                      >
+                        Search within 25 km
+                      </button>
+                    ) : (
+                      <button onClick={() => handleSearchChange("")}>
+                        Clear search
+                      </button>
+                    )}
+                  </article>
+                )}
+
+              {visibleItems.map((item, index) => {
+                if (!feed) {
+                  const formattedDistance =
+                    item.meters < 1000
+                      ? `${item.meters} m`
+                      : `${(item.meters / 1000).toFixed(1)} km`;
+                  const shortAddress = item.address?.startsWith(
+                    `${item.title}, `,
+                  )
+                    ? item.address.slice(item.title.length + 2)
+                    : item.address;
+
+                  return (
+                    <article key={item.id} className="business">
+                      <span>{index + 1}</span>
+                      <div>
+                        <b>{item.title}</b>
+                        <small>
+                          {formattedDistance} · {shortAddress}
+                        </small>
+                      </div>
+                      <button onClick={() => setSelectedDetail(item)}>
+                        View details
+                      </button>
+                    </article>
+                  );
+                }
+
+                const isSaved = savedPosts.some((s) => s.url === item.url);
+                const platformIcon =
+                  item.source === "YouTube"
+                    ? "▶"
+                    : item.source === "DEV"
+                      ? "DEV"
+                      : "Y";
+                const formattedDate = new Date(item.date).toLocaleString(
+                  "en-GB",
+                  {
+                    day: "numeric",
+                    month: "short",
+                    year: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  },
+                );
+
+                return (
+                  <article key={item.url} className="post">
+                    {item.image && (
+                      <a
+                        className="image"
+                        href={item.url}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        <img
+                          alt={item.title}
+                          loading="lazy"
+                          src={item.image}
+                          onError={(e) => {
+                            e.currentTarget.parentElement!.hidden = true;
+                          }}
+                        />
+                        {item.source === "YouTube" && <Play />}
+                      </a>
+                    )}
+                    <div className="pad">
+                      <div className="row">
+                        <span className="avatar" data-platform={item.source}>
+                          {platformIcon}
+                        </span>
+                        <div>
+                          <b>
+                            {item.source === "Hacker News"
+                              ? "Submitted by "
+                              : ""}
+                            {item.author}
+                          </b>
+                          <small>
+                            {item.source} · {formattedDate}
+                          </small>
+                        </div>
+                        <button
+                          aria-label={isSaved ? "Remove bookmark" : "Bookmark"}
+                          onClick={() => toggleBookmark(item, isSaved)}
+                        >
+                          <Bookmark fill={isSaved ? "currentColor" : "none"} />
+                        </button>
+                      </div>
+                      <h2>{item.title}</h2>
+                      {item.source === "Hacker News" &&
+                      /^https?:\/\//i.test(item.body) ? (
+                        <a
+                          className="story"
+                          href={item.body}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Read linked article <ArrowUpRight />
+                        </a>
+                      ) : (
+                        <p>{item.body}</p>
+                      )}
+                      <a href={item.url} target="_blank" rel="noreferrer">
+                        {item.source === "Hacker News"
+                          ? "View discussion"
+                          : "View original"}{" "}
+                        <ArrowUpRight />
+                      </a>
+                    </div>
+                  </article>
+                );
+              })}
+
+              {!feed && rawItems.length > visibleCount && (
+                <button
+                  className="more"
+                  onClick={() =>
+                    setVisibleCount(visibleCount + NEARBY_PAGE_SIZE)
+                  }
+                >
+                  Show more nearby
+                </button>
+              )}
+            </>
+          )}
         </div>
       </main>
-      {detail && (
+
+      {selectedDetail && (
         <dialog
           ref={(el) => {
             if (el && !el.open) el.showModal();
           }}
-          onClose={() => choose(null)}
+          onClose={() => setSelectedDetail(null)}
         >
-          <button aria-label="Close" onClick={() => choose(null)}>
+          <button aria-label="Close" onClick={() => setSelectedDetail(null)}>
             <X />
           </button>
-          <h2>{detail.title}</h2>
-          <p>{detail.address}</p>
-          <p>{detail.hours}</p>
-          <p>{detail.phone}</p>
+          <h2>{selectedDetail.title}</h2>
+          <p>{selectedDetail.address}</p>
+          <p>{selectedDetail.hours}</p>
+          <p>{selectedDetail.phone}</p>
           <a
-            href={
-              "https://www.google.com/maps/dir/?api=1&destination=" +
-              detail.lat +
-              "," +
-              detail.lon
-            }
+            href={`https://www.google.com/maps/dir/?api=1&destination=${selectedDetail.lat},${selectedDetail.lon}`}
             target="_blank"
             rel="noreferrer"
           >

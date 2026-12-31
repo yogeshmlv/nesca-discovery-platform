@@ -1,53 +1,80 @@
 "use client";
 import { useEffect, useRef } from "react";
-export default function MapView({ place, items, choose, limit }: any) {
-  const el = useRef<HTMLDivElement>(null);
+
+interface MapViewProps {
+  place: { lat: number; lon: number; label?: string };
+  items: any[];
+  limit: number;
+  choose: (item: any) => void;
+}
+
+export default function MapView({ place, items, choose, limit }: MapViewProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
-    let active = true,
-      cleanup = () => {};
+    let active = true;
+    let cleanup = () => {};
+
+    // Dynamically import Leaflet in the browser so SSR never accesses `window`.
     import("leaflet").then((L) => {
-      if (!active || !el.current) return;
+      if (!active || !containerRef.current) return;
+
       const center: [number, number] = [place.lat, place.lon];
-      const map = L.map(el.current, { zoomAnimation: false }).setView(center, 14);
-      cleanup = () => {
-        map.remove();
-      };
+      const map = L.map(containerRef.current, { zoomAnimation: false }).setView(
+        center,
+        14,
+      );
+      cleanup = () => map.remove();
+
       L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
         attribution:
           '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
       }).addTo(map);
+
+      // Blue dot for the user's selected location
       L.circleMarker(center, {
         radius: 9,
         color: "white",
         fillColor: "#3382fa",
         fillOpacity: 1,
       }).addTo(map);
+
       const bounds = L.latLngBounds([center]);
-      items.slice(0,limit).forEach((a: any, i: number) => {
-        const pos: [number, number] = [a.lat, a.lon];
-        bounds.extend(pos);
-        const label = document.createElement("span");
-        label.textContent = a.title;
-        L.marker(pos, {
+      items.slice(0, limit).forEach((item, index) => {
+        const position: [number, number] = [item.lat, item.lon];
+        bounds.extend(position);
+
+        const tooltip = document.createElement("span");
+        tooltip.textContent = item.title;
+
+        L.marker(position, {
           icon: L.divIcon({
             className: "pin",
-            html: String(i + 1),
+            html: String(index + 1),
             iconSize: [28, 28],
           }),
         })
           .addTo(map)
-          .bindTooltip(label)
-          .on("click", () => choose(a));
+          .bindTooltip(tooltip)
+          .on("click", () => choose(item));
       });
-      if (items.length)
-        map.fitBounds(bounds, { padding: [30, 30], maxZoom: 16, animate: false });
+
+      if (items.length > 0) {
+        map.fitBounds(bounds, {
+          padding: [30, 30],
+          maxZoom: 16,
+          animate: false,
+        });
+      }
     });
+
     return () => {
       active = false;
       cleanup();
     };
   }, [place, items, choose, limit]);
-  return <div className="map" ref={el} />;
+
+  return <div className="map" ref={containerRef} />;
 }
 
